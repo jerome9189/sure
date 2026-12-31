@@ -510,4 +510,93 @@ class Provider::SimplefinTest < ActiveSupport::TestCase
 
     assert_equal :network_error, error.error_type
   end
+
+  test "get_accounts follows same-origin 307 redirect and preserves basic auth credentials" do
+    authed_access_url = "https://user:secret@example.com/simplefin/access"
+    redirect_response = OpenStruct.new(
+      code: 307,
+      message: "Temporary Redirect",
+      headers: { "location" => "https://example.com/simplefin/access/accounts?poll=1" },
+      body: '{"x-api-message":["Response not ready yet."]}'
+    )
+    ok_response = OpenStruct.new(code: 200, body: '{"accounts": []}')
+
+    sequence = sequence("redirect_flow")
+    Provider::Simplefin.expects(:get)
+      .with("https://user:secret@example.com/simplefin/access/accounts?version=2", anything)
+      .in_sequence(sequence)
+      .returns(redirect_response)
+    Provider::Simplefin.expects(:get)
+      .with("https://user:secret@example.com/simplefin/access/accounts?poll=1", anything)
+      .in_sequence(sequence)
+      .returns(ok_response)
+
+    @provider.stubs(:sleep)
+
+    assert_equal({ accounts: [] }, @provider.get_accounts(authed_access_url))
+  end
+
+  test "get_accounts follows relative 307 redirect location" do
+    redirect_response = OpenStruct.new(
+      code: 307,
+      message: "Temporary Redirect",
+      headers: { "location" => "/simplefin/access/accounts?poll=2", "retry-after" => "5" },
+      body: '{"x-api-message":["Response not ready yet."]}'
+    )
+    ok_response = OpenStruct.new(code: 200, body: '{"accounts": []}')
+
+    sequence = sequence("relative_redirect")
+    Provider::Simplefin.expects(:get)
+      .with("https://example.com/simplefin/access/accounts?version=2", anything)
+      .in_sequence(sequence)
+      .returns(redirect_response)
+    Provider::Simplefin.expects(:get)
+      .with("https://example.com/simplefin/access/accounts?poll=2", anything)
+      .in_sequence(sequence)
+      .returns(ok_response)
+
+    @provider.expects(:sleep).with(5)
+
+    assert_equal({ accounts: [] }, @provider.get_accounts(@access_url))
+  end
+
+  test "get_accounts rejects cross-origin 307 redirect" do
+    authed_access_url = "https://user:secret@example.com/simplefin/access"
+    redirect_response = OpenStruct.new(
+      code: 307,
+      message: "Temporary Redirect",
+      headers: { "location" => "https://evil.example.net/steal" },
+      body: ""
+    )
+
+    Provider::Simplefin.expects(:get).once.returns(redirect_response)
+
+    error = assert_raises(Provider::Simplefin::SimplefinError) do
+      @provider.get_accounts(authed_access_url)
+    end
+
+    assert_equal :invalid_url, error.error_type
+    assert_match(/changed origin/i, error.message)
+  end
+
+  test "get_accounts raises fetch_failed when 307 redirect limit is exceeded" do
+    redirect_response = OpenStruct.new(
+      code: 307,
+      message: "Temporary Redirect",
+      headers: { "location" => "https://example.com/simplefin/access/accounts?poll=loop" },
+      body: '{"x-api-message":["Response not ready yet."]}'
+    )
+
+    Provider::Simplefin.expects(:get)
+      .times(Provider::Simplefin::MAX_REDIRECTS + 1)
+      .returns(redirect_response)
+    @provider.stubs(:sleep)
+
+    error = assert_raises(Provider::Simplefin::SimplefinError) do
+      @provider.get_accounts(@access_url)
+    end
+
+    assert_equal :fetch_failed, error.error_type
+    assert_match(/307/, error.message)
+  end
 end

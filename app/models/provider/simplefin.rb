@@ -16,6 +16,12 @@ class Provider::Simplefin
   INITIAL_RETRY_DELAY = 2 # seconds
   MAX_RETRY_DELAY = 30 # seconds
 
+  # SimpleFIN Bridge returns HTTP 307 Temporary Redirect ("Response not ready yet.")
+  # while a slow bank fetch finishes in the background.
+  MAX_REDIRECTS = 10
+  DEFAULT_REDIRECT_DELAY = 3 # seconds
+  MAX_REDIRECT_DELAY = 15 # seconds
+
   # Errors that are safe to retry (transient network issues)
   RETRYABLE_ERRORS = [
     SocketError,
@@ -126,7 +132,7 @@ class Provider::Simplefin
     # Response handling happens inside the retry block so transient 5xx
     # responses are re-attempted, not just network-layer failures.
     with_retries("GET /accounts") do |attempt|
-      response = self.class.get(accounts_url, **guarded_request_options(access_url, attempt: attempt))
+      response = get_with_redirects(accounts_url, access_url: access_url, attempt: attempt)
 
       case response.code
       when 200
@@ -173,6 +179,61 @@ class Provider::Simplefin
   end
 
   private
+    # Follows same-origin HTTP 307 Temporary Redirect responses returned by
+    # SimpleFIN Bridge while a slow bank refresh is still running, re-checking
+    # every hop with guarded_request_options and preserving Basic Auth only on
+    # the original origin.
+    def get_with_redirects(url, access_url:, attempt: 0)
+      current_url = url
+      redirects = 0
+
+      loop do
+        response = self.class.get(current_url, **guarded_request_options(current_url, attempt: attempt))
+        return response unless response.code == 307
+
+        location = response.headers&.[]("location") || response.headers&.[]("Location")
+        return response if location.blank? || redirects >= MAX_REDIRECTS
+
+        redirects += 1
+        current_url = resolve_same_origin_redirect_url!(current_url, location, access_url)
+        delay = redirect_retry_delay(response)
+        Rails.logger.info(
+          "SimpleFin API: 307 Temporary Redirect (follow #{redirects}/#{MAX_REDIRECTS}), retrying in #{delay}s..."
+        )
+        sleep(delay) if delay.positive?
+      end
+    end
+
+    def resolve_same_origin_redirect_url!(current_url, location, access_url)
+      base_uri = URI.parse(access_url.to_s)
+      target_uri = URI.join(URI.parse(current_url.to_s), location.to_s)
+
+      same_origin = target_uri.scheme == base_uri.scheme &&
+        target_uri.host&.casecmp?(base_uri.host) &&
+        target_uri.port == base_uri.port
+
+      unless same_origin
+        raise SimplefinError.new("SimpleFIN redirect changed origin", :invalid_url)
+      end
+
+      if base_uri.userinfo.present? && target_uri.userinfo.blank?
+        target_uri.userinfo = base_uri.userinfo
+      end
+
+      target_uri.to_s
+    rescue URI::InvalidURIError
+      raise SimplefinError.new("SimpleFIN redirect URL is invalid", :invalid_url)
+    end
+
+    def redirect_retry_delay(response)
+      retry_after = response.headers&.[]("retry-after") || response.headers&.[]("Retry-After")
+      if retry_after.present? && retry_after.to_s.match?(/\A\d+\z/)
+        retry_after.to_i.clamp(1, MAX_REDIRECT_DELAY)
+      else
+        DEFAULT_REDIRECT_DELAY
+      end
+    end
+
     # Checks the URL, then pins the connection to one of the checked
     # addresses; each retry moves on to the next one, like the resolver
     # fallback of an unpinned connection. No redirects: a redirect target
